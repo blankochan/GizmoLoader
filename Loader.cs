@@ -1,67 +1,12 @@
 using GizmoLoader.Attributes;
 
 using MelonLoader;
+using MelonLoader.Utils;
 
 using System.Reflection;
 using System.Runtime.Loader;
 
 namespace GizmoLoader;
-
-public struct GizmoModInfo
-{
-    public readonly string Path;
-    public readonly string Hash;
-
-    public readonly MelonAssembly Assembly;
-    public readonly AssemblyLoadContext LoadContext;
-    public Dictionary<string, object> FieldMapping
-    {
-        get => GetFieldMapping();
-        set => SetFieldMapping(value);
-    }
-
-    public GizmoModInfo(MelonAssembly assembly, AssemblyLoadContext loadCtx, string path)
-    {
-        Assembly = assembly;
-        LoadContext = loadCtx;
-        Path = path;
-        Hash = assembly.Hash;
-    }
-
-    public Dictionary<string, object> GetFieldMapping()
-    {
-        Dictionary<string, object> fieldMapping = new();
-        foreach (MelonBase melon in this.Assembly.LoadedMelons)
-        {
-            /// Handle Autoproperties 
-            foreach (PropertyInfo property in melon.GetType().GetProperties().Where(prop => prop.IsDefined(typeof(ReloadableProperty), false)))
-            {
-                FieldInfo backingField = melon.GetType().GetField($"<{property.Name}>k__BackingField", BindingFlags.NonPublic);
-                if (backingField != null)
-                {
-                    fieldMapping.Add(backingField.Name, backingField.GetValue(melon));
-                }
-            }
-            foreach (FieldInfo field in melon.GetType().GetFields().Where(field => field.IsDefined(typeof(ReloadableField), false)))
-            {
-                fieldMapping.Add(field.Name, field.GetValue(melon));
-            }
-        }
-        return fieldMapping;
-    }
-
-    public void SetFieldMapping(Dictionary<string, object> mapping)
-    {
-        foreach (MelonBase melon in this.Assembly.LoadedMelons)
-        {
-            foreach (FieldInfo field in melon.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic))
-            {
-                if (mapping.TryGetValue(field.Name, out object value))
-                    field.SetValue(melon, value);
-            }
-        }
-    }
-}
 
 public static class Loader
 {
@@ -88,24 +33,15 @@ public static class Loader
         if (!LoadedGizmoMods.TryGetValue(e.FullPath, out GizmoModInfo oldInstance))
             return;
 
-        for (int i = 0; i < 10; i++)
-        {
-            try
-            {
-                if (sha256File(e.FullPath) == oldInstance.Hash)
-                    return;
+        if (sha256File(e.FullPath) == oldInstance.Hash)
+            return;
 
-                GizmoMain.Logger.Msg("Reloading: " + e.Name);
-                var fieldMapping = oldInstance.FieldMapping;
-                Unload(e.FullPath);
-                Load(e.FullPath, fieldMapping);
-                return;
-            }
-            catch (IOException)
-            {
-                Thread.Sleep(300);
-            }
-        }
+        GizmoMain.Logger.Msg("Reloading: " + e.Name);
+        var fieldMapping = oldInstance.FieldMapping;
+
+        Unload(e.FullPath);
+        Load(e.FullPath, isReload: true, fieldMapping: fieldMapping);
+
     }
 
     internal static void OnDeleted(object sender, FileSystemEventArgs e)
@@ -114,22 +50,41 @@ public static class Loader
         Unload(e.FullPath);
     }
 
-    public static GizmoModInfo Load(string path, Dictionary<string, object> fieldMapping = null)
+    private static string cloneToTmp(string sourcePath)
+    {
+        string cloneFileName = $"{Guid.NewGuid()}.dll";
+        string clonePath = Path.Combine(MelonEnvironment.MelonBaseDirectory + GizmoMain.GizmoTempDirectory, cloneFileName);
+
+        File.Copy(sourcePath, clonePath);
+        return clonePath;
+    }
+
+    public static GizmoModInfo Load(string path, bool isReload = false, Dictionary<string, object> fieldMapping = null)
     {
         if (loadedGizmoMods.ContainsKey(path))
             throw new ArgumentException($"{path} is already loaded");
 
-        using (FileStream fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        string clonePath = cloneToTmp(path);
+        using (FileStream fs = File.Open(clonePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
             AssemblyLoadContext loadCtx = new("GizmoLoader IsolatedAssemblyContext: " + path, true);
             Assembly rawAssembly = loadCtx.LoadFromStream(fs);
-            MelonAssembly newMelonAssembly = MelonAssembly.LoadMelonAssembly(path, rawAssembly, true);
+            MelonAssembly newMelonAssembly = MelonAssembly.LoadMelonAssembly(clonePath, rawAssembly, true);
 
-            GizmoModInfo modInfo = new(newMelonAssembly, loadCtx, path);
+            GizmoModInfo modInfo = new(newMelonAssembly, loadCtx, path, clonePath);
             if (fieldMapping != null)
                 modInfo.FieldMapping = fieldMapping;
             foreach (MelonBase melon in newMelonAssembly.LoadedMelons)
+            {
+                if (melon.GetType().GetMethod("OnGizmoLoaded") is MethodInfo gizmoLateLoadedMethod)
+                    gizmoLateLoadedMethod.Invoke(melon, null);
+
+                if (isReload)
+                    if (melon.GetType().GetMethod("OnGizmoReload") is MethodInfo gizmoReloadMethod)
+                        gizmoReloadMethod.Invoke(melon, null);
+
                 melon.Register();
+            }
 
             loadedGizmoMods.Add(path, modInfo);
             return modInfo;
@@ -140,6 +95,7 @@ public static class Loader
     {
         if (!loadedGizmoMods.TryGetValue(path, out GizmoModInfo modInfo))
             return;
+
         MelonAssembly assembly = modInfo.Assembly;
         assembly.UnregisterMelons();
 
@@ -150,5 +106,6 @@ public static class Loader
 
         modInfo.LoadContext.Unload();
         loadedGizmoMods.Remove(path);
+        File.Delete(modInfo.ClonePath);
     }
 }
